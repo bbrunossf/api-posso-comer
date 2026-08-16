@@ -205,6 +205,36 @@ def estimar():
         "estimado": True,
     })
 
+@app.post("/embed")
+def embed():
+    """Embedding de um texto (text-embedding-3-small, 1536 dims) — para busca
+    semântica do módulo Posso Comer? (vizinhos no banco vetorial de alimentos)."""
+    data = request.get_json(silent=True) or {}
+    texto = (data.get("texto") or "").strip()
+    if not texto:
+        return jsonify({"erro": "informe 'texto'"}), 400
+
+    if FAKE:
+        print("[FAKE] /embed — vetor de teste (zeros)", flush=True)
+        return jsonify({"embedding": [0.0] * 1536, "dims": 1536, "fake": True})
+
+    try:
+        resp = httpx.post(
+            "https://api.openai.com/v1/embeddings",
+            headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
+            json={"model": "text-embedding-3-small", "input": texto},
+            timeout=TIMEOUT_S,
+        )
+        resp.raise_for_status()
+        emb = resp.json()["data"][0]["embedding"]
+    except httpx.HTTPStatusError as e:
+        return jsonify({"erro": f"embedding indisponível (HTTP {e.response.status_code})"}), 502
+    except (httpx.HTTPError, KeyError, IndexError) as e:
+        return jsonify({"erro": f"embedding indisponível: {e}"}), 502
+
+    return jsonify({"embedding": emb, "dims": len(emb)})
+
+
 
 if __name__ == "__main__":
     print(f"API Posso Comer — modo {'FAKE' if FAKE else 'REAL'} ({MODELO}) — porta {PORTA}")

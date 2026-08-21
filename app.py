@@ -10,7 +10,11 @@ Endpoints:
     POST /interpretar  — {texto?} | {imagem_base64, mime}
                          -> {nome_sugerido, descricao, modo}  (guia a busca no banco)
     POST /estimar      — {descricao, porcao_g?}
-                         -> {kcal_100g, sodio_mg_100g, kcal_porcao, sodio_mg_porcao, estimado}
+                         -> {kcal_100g, sodio_mg_100g, kcal_porcao, sodio_mg_porcao,
+                             carboidratos_g_100g, proteinas_g_100g, gorduras_totais_g_100g,
+                             fibras_g_100g, ..._porcao, estimado}
+    POST /estruturar-registro — {texto} (relato livre de 48h)
+                         -> {itens: [{dia, refeicao, descricao, valor, unidade}]}
 
 Config (.env):
     OPENAI_API_KEY=sk-...   (chave OpenAI; pendente: Bruno preencher)
@@ -24,6 +28,7 @@ Executar:  ~/.venv/bin/python app.py   (bind 127.0.0.1, só o app local chama)
 import base64
 import json
 import os
+import re
 
 import httpx
 from dotenv import load_dotenv
@@ -53,8 +58,10 @@ _PROMPT_INTERPRETAR = (
 _PROMPT_ESTIMAR = (
     "Estime valores nutricionais de um alimento por 100 g. Responda APENAS com um "
     "JSON válido, sem texto extra, no formato: "
-    '{"kcal_100g": numero, "sodio_mg_100g": numero}. Use referências típicas '
-    "brasileiras (TACO) quando possível; arredonde para inteiros."
+    '{"kcal_100g": numero, "sodio_mg_100g": numero, "carboidratos_g_100g": numero, '
+    '"proteinas_g_100g": numero, "gorduras_totais_g_100g": numero, '
+    '"fibras_g_100g": numero}. Use referências típicas brasileiras (TACO) quando '
+    "possível; arredonde para inteiros. Valores desconhecidos: 0."
 )
 
 
@@ -187,23 +194,148 @@ def estimar():
         return jsonify({"erro": f"LLM indisponível: {e}"}), 502
 
     if d is None:  # modo FAKE
-        d = {"kcal_100g": 400, "sodio_mg_100g": 200}
+        d = {"kcal_100g": 400, "sodio_mg_100g": 200, "carboidratos_g_100g": 60,
+             "proteinas_g_100g": 8, "gorduras_totais_g_100g": 12, "fibras_g_100g": 2}
 
     if not _json_valido(d, ("kcal_100g", "sodio_mg_100g")):
         return jsonify({"erro": "resposta do LLM em formato inesperado"}), 502
 
-    kcal_100g = max(0.0, float(d["kcal_100g"]))
-    sodio_100g = max(0.0, float(d["sodio_mg_100g"]))
+    def _num(chave):
+        try:
+            return max(0.0, float(d.get(chave, 0.0)))
+        except (TypeError, ValueError):
+            return 0.0
+
+    kcal_100g = _num("kcal_100g")
+    sodio_100g = _num("sodio_mg_100g")
     porcao = porcao_g or 100.0
+
+    # Macros por 100g (estimativa LLM). Campos novos são retrocompatíveis —
+    # o módulo Posso Comer lê apenas kcal/sódio e ignora o resto.
+    macros_100g = {
+        "carboidratos_g_100g": _num("carboidratos_g_100g"),
+        "proteinas_g_100g": _num("proteinas_g_100g"),
+        "gorduras_totais_g_100g": _num("gorduras_totais_g_100g"),
+        "fibras_g_100g": _num("fibras_g_100g"),
+    }
 
     return jsonify({
         "kcal_100g": round(kcal_100g, 1),
         "sodio_mg_100g": round(sodio_100g, 1),
         "kcal_porcao": round(kcal_100g * porcao / 100.0, 1),
         "sodio_mg_porcao": round(sodio_100g * porcao / 100.0, 1),
+        "carboidratos_g_porcao": round(macros_100g["carboidratos_g_100g"] * porcao / 100.0, 1),
+        "proteinas_g_porcao": round(macros_100g["proteinas_g_100g"] * porcao / 100.0, 1),
+        "gorduras_totais_g_porcao": round(macros_100g["gorduras_totais_g_100g"] * porcao / 100.0, 1),
+        "fibras_g_porcao": round(macros_100g["fibras_g_100g"] * porcao / 100.0, 1),
         "porcao_g": porcao,
         "estimado": True,
     })
+
+_REFEICOES_VALIDAS = {
+    "cafe_da_manha", "colacao", "almoco", "lanche", "jantar", "ceia", "outro",
+}
+
+_PROMPT_ESTRUTURAR = (
+    "Você estrutura um relato de registro alimentar de 48 horas (2 dias) em itens "
+    "consumidos pelo paciente. Para cada alimento, bebida ou preparação mencionada, "
+    "crie UM item — itens compostos (ex.: 'arroz, feijão e bife') viram itens "
+    "separados. Responda APENAS com um JSON válido, sem texto extra, no formato: "
+    '{"itens": [{"dia": 1 ou 2, '
+    '"refeicao": "cafe_da_manha"|"colacao"|"almoco"|"lanche"|"jantar"|"ceia"|"outro", '
+    '"descricao": "alimento curto e objetivo (ex.: arroz branco cozido)", '
+    '"valor": <número> ou null, '
+    '"unidade": "g"|"kg"|"ml"|"fatia"|"copo"|"xicara"|"xicara_cafe"|"colher_sopa"'
+    '|"colher_sobremesa"|"colher_cha"|"concha"|"unidade"|null}]}. '
+    "Inclua bebidas e lanches. Se a quantidade não estiver clara, use valor e "
+    "unidade null. NÃO calcule, estime nem busque nutrientes — apenas estruture."
+)
+
+MAX_ITENS = 200
+MAX_TEXTO = 20_000
+
+
+@app.post("/estruturar-registro")
+def estruturar_registro():
+    """Relato livre de 48h → lista de itens estruturados (sem nutrientes)."""
+    data = request.get_json(silent=True) or {}
+    texto = (data.get("texto") or "").strip()
+
+    if not texto:
+        return jsonify({"erro": "informe 'texto' com o relato do registro alimentar"}), 400
+    if len(texto) > MAX_TEXTO:
+        return jsonify({"erro": f"texto muito longo (máx {MAX_TEXTO} caracteres)"}), 400
+
+    if FAKE:
+        # Determinístico p/ testes: uma linha do relato = um item
+        print("[FAKE] /estruturar-registro — split por linhas", flush=True)
+        linhas = [l.strip() for l in texto.splitlines() if l.strip()]
+        metade = max(1, len(linhas) // 2)
+        itens = []
+        for i, linha in enumerate(linhas):
+            m = re.match(r"^(\d+(?:[.,]\d+)?)\s*([a-z]+)\s+(?:de\s+)?(.+)$",
+                         linha, re.I)
+            if m:
+                valor = float(m.group(1).replace(",", "."))
+                unidade = m.group(2).lower()
+                descricao = m.group(3).strip()
+            else:
+                valor, unidade, descricao = None, None, linha
+            itens.append({
+                "dia": 1 if i < metade else 2,
+                "refeicao": "outro",
+                "descricao": descricao,
+                "valor": valor,
+                "unidade": unidade,
+            })
+        itens = itens[:MAX_ITENS]
+        return jsonify({"itens": itens, "modo": "fake", "total_itens": len(itens)})
+
+    user_content = [{"type": "text",
+                     "text": f"Estruture o seguinte registro alimentar de 48h:\n\n{texto}"}]
+
+    try:
+        d = _resposta_llm(_PROMPT_ESTRUTURAR, user_content)
+    except httpx.HTTPStatusError as e:
+        return jsonify({"erro": f"LLM indisponível (HTTP {e.response.status_code})"}), 502
+    except (httpx.HTTPError, json.JSONDecodeError, KeyError) as e:
+        return jsonify({"erro": f"LLM indisponível: {e}"}), 502
+
+    if d is None or not isinstance(d.get("itens"), list):
+        return jsonify({"erro": "resposta do LLM em formato inesperado"}), 502
+
+    itens = []
+    for raw in d["itens"][:MAX_ITENS]:
+        if not isinstance(raw, dict):
+            continue
+        descricao = str(raw.get("descricao") or "").strip()
+        if not descricao:
+            continue
+        try:
+            dia = int(raw.get("dia", 1))
+        except (TypeError, ValueError):
+            dia = 1
+        refeicao = str(raw.get("refeicao") or "outro").strip().lower()
+        if refeicao not in _REFEICOES_VALIDAS:
+            refeicao = "outro"
+        valor = raw.get("valor")
+        unidade = raw.get("unidade")
+        try:
+            valor = None if valor in (None, "", "null") else float(valor)
+        except (TypeError, ValueError):
+            valor = None
+        if unidade is not None:
+            unidade = str(unidade).strip().lower() or None
+        itens.append({
+            "dia": 1 if dia not in (1, 2) else dia,
+            "refeicao": refeicao,
+            "descricao": descricao,
+            "valor": valor,
+            "unidade": unidade,
+        })
+
+    return jsonify({"itens": itens, "modo": "real", "total_itens": len(itens)})
+
 
 @app.post("/embed")
 def embed():
